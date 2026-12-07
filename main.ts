@@ -1,10 +1,14 @@
 // Rubik's Cube solver for rubiks-cube-solver-01: Herbert Kociemba's two-phase algorithm,
 // implemented from the algorithm's standard coordinates (twist, flip, UD-slice, permutation
 // subsets), searching all three subgroup axes and the inverse cube (6 views) with a fixed
-// deterministic node budget per view. Phase 1 enumerates subgroup entries starting two moves
-// past the phase-1 lower bound; phase 2 is branch-and-bound against the best total so far.
-// Pruning tables: slice-twist, slice-flip, flip-twist (phase 1); slice-corner-parity and
-// slice-edge-parity (phase 2). No clock is read; budgets count search nodes only.
+// deterministic node budget shared across views and cubes. Phase 1 enumerates subgroup
+// entries starting two moves past the phase-1 lower bound, ordering each node's children by
+// their phase-1 distance estimate (precomputed per-coordinate policy tables: for every
+// twist/slice and flip/slice state, the slice-twist / slice-flip distance after each move),
+// so promising subgroup entries are reached first; phase 2 is branch-and-bound against the
+// best total so far. Pruning tables: slice-twist, slice-flip, flip-twist (phase 1);
+// slice-corner-parity and slice-edge-parity (phase 2). No clock is read; budgets count
+// search nodes only.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -223,7 +227,7 @@ for (let last = 0; last < 7; last++) {
 
 const T = {};
 function moveTable(corners, coord, size) {
-  const table = new Int32Array(size * 18);
+  const table = new Uint16Array(size * 18);
   const cube = new Cube();
   const apply = corners ? 'cornerMultiply' : 'edgeMultiply';
   for (let i = 0; i < size; i++) {
@@ -316,6 +320,29 @@ function initTables() {
     }
     T[name] = tab;
   }
+  { // Policy tables: child phase-1 distance estimates per move, for ordering phase-1 children.
+    // ddST[(twist*495+slice)*18+m] = slice-twist distance after move m; ddSF likewise for flip/slice.
+    const sliceMove2 = new Int32Array(N_SLICE * 18);
+    for (let sl = 0; sl < N_SLICE; sl++) for (let m = 0; m < 18; m++) sliceMove2[sl*18+m] = (T.FRtoBR[sl*24*18+m] / 24) | 0;
+    const ddST = new Uint8Array(N_TWIST * N_SLICE * 18);
+    for (let twist = 0; twist < N_TWIST; twist++) {
+      const t18 = twist * 18;
+      for (let slice = 0; slice < N_SLICE; slice++) {
+        const base = (twist * N_SLICE + slice) * 18, s18 = slice * 18;
+        for (let m = 0; m < 18; m++) ddST[base+m] = T.sliceTwist[T.twist[t18+m] * N_SLICE + sliceMove2[s18+m]];
+      }
+    }
+    T.ddST = ddST;
+    const ddSF = new Uint8Array(N_FLIP * N_SLICE * 18);
+    for (let flip = 0; flip < N_FLIP; flip++) {
+      const f18 = flip * 18;
+      for (let slice = 0; slice < N_SLICE; slice++) {
+        const base = (flip * N_SLICE + slice) * 18, s18 = slice * 18;
+        for (let m = 0; m < 18; m++) ddSF[base+m] = T.sliceFlip[T.flip[f18+m] * N_SLICE + sliceMove2[s18+m]];
+      }
+    }
+    T.ddSF = ddSF;
+  }
   T.ready = true;
 }
 
@@ -329,7 +356,10 @@ function solveView(cube, nodes, bestLenInit, d1StartOffset) {
   const urfMove = T.URFtoDLF, urdfMove = T.URtoDF, merge = T.merge;
   const urtoulMove = T.URtoUL, ubtodfMove = T.UBtoDF;
   const pURF = T.sliceURFParity, pURDF = T.sliceURDFParity;
+  const ddST = T.ddST, ddSF = T.ddSF;
   const path = new Int8Array(64);
+  const candM = new Int8Array(64 * 18), candD = new Int8Array(64 * 18);
+  const ordM = new Int8Array(64 * 18), ordD = new Int8Array(64 * 18);
   let best = null, bestLen = bestLenInit, spent = 0, stop = false;
 
   function phase2(depth, urdf, urf, fr, par, last) {
@@ -346,12 +376,12 @@ function solveView(cube, nodes, bestLenInit, d1StartOffset) {
       if (stop) return;
     }
   }
-  function startPhase2(d1) {
-    let urf = urf0, fr = fr0, par = parity0, a = urtoul0, b = ubtodf0;
+  function startPhase2(d1, fr) {
+    let urf = urf0, par = parity0, a = urtoul0, b = ubtodf0;
     for (let i = 0; i < d1; i++) {
       const m = path[i];
-      urf = urfMove[urf*18+m]; fr = frMove[fr*18+m]; par = PARITY_MOVE[par*18+m];
-      a = urtoulMove[a*18+m]; b = ubtodfMove[b*18+m];
+      urf = urfMove[urf*18+m]; a = urtoulMove[a*18+m]; b = ubtodfMove[b*18+m];
+      if (m % 3 !== 1) par ^= 1;
     }
     const urdf = merge[a*336+b];
     let d2min = pURDF[(urdf*24+fr)*2+par];
@@ -359,22 +389,52 @@ function solveView(cube, nodes, bestLenInit, d1StartOffset) {
     if (d1 + d2min >= bestLen) return;
     phase2(d1, urdf, urf, fr, par, d1 === 0 ? 6 : (path[d1-1]/3)|0);
   }
-  function phase1(depth, togo, flip, twist, fr, last) {
+  // dKnown is the phase-1 distance estimate max(sliceFlip, sliceTwist) for this node when the
+  // parent already computed it while ordering children, else -1. The flip-twist table refines
+  // it near the depth limit.
+  function phase1(depth, togo, flip, twist, fr, last, dKnown) {
     if ((++spent & 1023) === 0 && spent > nodes) { stop = true; return; }
-    const slice = sliceOf[fr];
-    let d = sliceFlip[flip*495+slice];
-    const d2 = sliceTwist[twist*495+slice]; if (d2 > d) d = d2;
-    if (d >= togo - 2) { const d3 = flipTwist[flip*2187+twist]; if (d3 > d) d = d3; }
+    let d = dKnown;
+    if (d < 0) {
+      const slice = sliceOf[fr];
+      d = sliceFlip[flip*495+slice];
+      const d2 = sliceTwist[twist*495+slice]; if (d2 > d) d = d2;
+    }
+    if (togo > 0 && d >= togo - 2) { const d3 = flipTwist[flip*2187+twist]; if (d3 > d) d = d3; }
     if (togo === 0) {
-      if (d === 0 && (depth === 0 || !IN2[path[depth-1]])) startPhase2(depth);
+      if (d === 0 && (depth === 0 || !IN2[path[depth-1]])) startPhase2(depth, fr);
       return;
     }
     if (d > togo) return;
     const next = NEXT1[last];
     const f18 = flip * 18, t18 = twist * 18, fr18 = fr * 18;
+    // Order children by their estimated phase-1 distance after the move (policy tables):
+    // moves that reduce the estimate first, then equal, then increasing. The estimate changes
+    // by at most one per move, so three buckets suffice. Children whose estimate already
+    // exceeds the remaining depth are pruned here instead of at entry.
+    const slice = sliceOf[fr];
+    const dApprox = dKnown >= 0 ? dKnown
+      : Math.max(sliceFlip[flip*495+slice], sliceTwist[twist*495+slice]);
+    const stBase = (twist * 495 + slice) * 18, sfBase = (flip * 495 + slice) * 18;
+    const base = depth * 18;
+    let nc = 0, c0 = 0, c1 = 0;
     for (let k = 0; k < next.length; k++) {
-      const m = next[k]; path[depth] = m;
-      phase1(depth + 1, togo - 1, flipMove[f18+m], twistMove[t18+m], frMove[fr18+m], (m/3)|0);
+      const m = next[k];
+      let dd = ddST[stBase+m];
+      const d2 = ddSF[sfBase+m]; if (d2 > dd) dd = d2;
+      if (dd > togo - 1) continue;
+      candM[base+nc] = m; candD[base+nc] = dd; nc++;
+      if (dd < dApprox) c0++; else if (dd === dApprox) c1++;
+    }
+    let o0 = 0, o1 = c0, o2 = c0 + c1;
+    for (let i = 0; i < nc; i++) {
+      const dd = candD[base+i];
+      const pos = base + (dd < dApprox ? o0++ : (dd === dApprox ? o1++ : o2++));
+      ordM[pos] = candM[base+i]; ordD[pos] = dd;
+    }
+    for (let i = 0; i < nc; i++) {
+      const m = ordM[base+i]; path[depth] = m;
+      phase1(depth + 1, togo - 1, flipMove[f18+m], twistMove[t18+m], frMove[fr18+m], (m/3)|0, ordD[base+i]);
       if (stop) return;
     }
   }
@@ -387,23 +447,25 @@ function solveView(cube, nodes, bestLenInit, d1StartOffset) {
   for (let d1 = d10; d1 < d10 + d1StartOffset; d1++) seq.push(d1);
   for (const d1 of seq) {
     if (stop || d1 >= bestLen) continue;
-    phase1(0, d1, flip0, twist0, fr0, 6);
+    phase1(0, d1, flip0, twist0, fr0, 6, -1);
   }
   return { moves: best, spent };
 }
 
-function solveCube(cube, nodePool) {
+function solveCube(cube, pool) {
   let best = null;
   const views = [];
   for (const R of ROTS) for (const inv of [false, true]) views.push({ R, inv });
   for (const { R, inv } of views) {
-    if (best && best.length <= 17) break;
+    if (best && best.length <= 16) { pool.viewsLeft--; continue; }
+    // Equal share of the remaining pool per remaining view, capped: views after an early
+    // finish (a cube solved in 16 or fewer) inherit the saved budget.
+    const budget = Math.min(3500000, Math.max(1200000, Math.floor(pool.remaining / pool.viewsLeft)));
+    pool.viewsLeft--;
     let c = rotateCube(cube, R);
     if (inv) c = invertCube(c);
-    const budget = Math.min(6000000, nodePool.remaining);
-    if (budget <= 0) break;
     const r = solveView(c, budget, best ? best.length : 23, 2);
-    nodePool.remaining -= r.spent;
+    pool.remaining -= r.spent;
     if (!r.moves) continue;
     let moves = r.moves.slice();
     if (inv) moves = moves.reverse().map(m => ((m/3)|0) * 3 + [2,1,0][m % 3]);
@@ -434,7 +496,7 @@ initTables();
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(I).sort();
-const nodePool = { remaining: 360000000 };
+const nodePool = { remaining: 150000000, viewsLeft: ids.length * 6 };
 for (const id of ids) {
   const cube = Cube.fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
   const moves = cube ? solveCube(cube, nodePool) : null;
